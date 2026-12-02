@@ -28,7 +28,21 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "common"), str(ROOT / "scripts")]
 from traffic_common.config import load_dotenv  # noqa: E402
 
-MOTO_PORT = 5055
+def free_port() -> int:
+    """A port nobody listens on, so a second run (or a stale one) never shares the AWS mock."""
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def port_in_use(port: int) -> bool:
+    import socket
+    with socket.socket() as s:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+MOTO_PORT = free_port()
 
 
 def setup_env(tick_seconds: int) -> None:
@@ -159,6 +173,10 @@ def main(argv=None) -> int:
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--no-server", action="store_true")
     args = ap.parse_args(argv)
+    if not args.no_server and port_in_use(args.port):
+        print(f"Port {args.port} is already in use (another `tasks.py local` still running?). "
+              f"Stop it, or pick another port: python tasks.py local --port 8081")
+        return 1
     setup_env(args.tick_seconds)
     if not (ROOT / "data" / "processed" / "sensor_meta.json").exists():
         print("Run `python tasks.py download` and `python tasks.py eda` first.")

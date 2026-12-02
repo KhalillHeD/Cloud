@@ -2,3 +2,6 @@ langchain-core>=0.3,<2
 langchain-aws>=0.2
 langchain-anthropic>=0.3
 langchain-openai>=0.3
+# python3.11 Lambda = Amazon Linux 2 (glibc 2.26): newer releases ship only manylinux_2_28 wheels
+numpy<2.3
+tiktoken<0.12
