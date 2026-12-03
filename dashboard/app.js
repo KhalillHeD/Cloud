@@ -1,295 +1,382 @@
-// Real-Time Traffic Analytics dashboard (block 10). Plain JS + Leaflet + Chart.js.
+// Real-Time Traffic Analytics dashboard (block 10). Plain JS + Leaflet; charts are inline SVG.
 "use strict";
 
 const CFG = window.APP_CONFIG || {};
 const API = (CFG.apiBase || "").replace(/\/$/, "");
 const LEVELS = ["free", "moderate", "heavy", "severe", "unknown"];
 const LEVEL_LABEL = { free: "Free", moderate: "Moderate", heavy: "Heavy", severe: "Severe", unknown: "No data" };
-const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const COLOR = () => ({ free: css("--good"), moderate: css("--warning"), heavy: css("--serious"),
-                       severe: css("--critical"), unknown: css("--unknown") });
-// slider positions: -12..0 = past 5-min slots, 1..3 = forecast horizons
-const FUTURE = { 1: 15, 2: 30, 3: 60 };
+const PAGES = {
+  overview: ["Overview", "Replayed METR-LA traffic on monitored Los Angeles highways"],
+  map: ["Live map", "Select a sensor to see its travel time and forecast"],
+  roads: ["Roads", "Segments ranked by delay"],
+  alerts: ["Alerts", "Congestion detected or forecast by the pipeline"],
+  assistant: ["Assistant", "Ask about current traffic, forecasts or history"],
+};
+const TIMES = [-60, -45, -30, -15, 0, 15, 30, 60];
+const QUESTIONS = ["Which roads will be congested in 30 minutes, and why?", "What is the traffic like right now?",
+                   "Which hours are usually the most congested?"];
 const MPS = 0.44704;
 
-const state = { meta: {}, latest: null, view: [], viewKind: "now", selected: null, markers: {}, tick: 300,
-                timer: null, chat: [] };
+const state = { meta: {}, latest: null, view: [], mins: 0, selected: null, markers: {}, tick: 300, timer: null, chat: [],
+                alerts: [], filter: "congested", alertFilter: "all", page: "overview", viewSeq: 0, detailSeq: 0 };
+
+const $ = (id) => document.getElementById(id);
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const colors = () => ({ free: css("--good"), moderate: css("--warning"), heavy: css("--serious"), severe: css("--critical"), unknown: css("--unknown") });
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const lv = (l) => (LEVELS.includes(l) ? l : "unknown");
+const fmtTime = (ts) => (ts || "").slice(11, 16) || "–";
+const fmtS = (s) => (s == null ? "–" : `${Math.round(s)} s`);
+const fmtMph = (s) => (s == null ? "–" : `${Math.round(s)} mph`);
+const fmtDelay = (d) => (d == null ? "–" : `${Math.round(d) > 0 ? "+" : ""}${Math.round(d)} s`);
+const pill = (l) => `<span class="pill"><i class="dot ${lv(l)}"></i>${LEVEL_LABEL[lv(l)]}</span>`;
+const congested = (v) => v.level === "heavy" || v.level === "severe";
+const byDelay = (a, b) => (b.delay_s ?? -1e9) - (a.delay_s ?? -1e9);
+const timed = () => state.page === "map" || state.page === "roads";
+const addMin = (ts, m) => { const d = new Date(ts + "Z"); d.setUTCMinutes(d.getUTCMinutes() + m); return d.toISOString().slice(0, 19); };
 
 async function api(path, opts) {
   const r = await fetch(API + path, opts);
   if (!r.ok) throw new Error(`${path}: HTTP ${r.status}`);
   return r.json();
 }
+function showError(err) {
+  if (err) console.error(err);
+  $("error").hidden = !err;
+  $("error").textContent = err ? `Could not load traffic data (${err.message}). Retrying automatically.` : "";
+}
+function press(group, test) { group.querySelectorAll("button").forEach((b) => b.setAttribute("aria-pressed", test(b))); }
 
-const fmtTime = (ts) => (ts || "").slice(11, 16);
-const fmtS = (s) => (s == null ? "–" : `${Math.round(s)} s`);
-const addMin = (ts, m) => {
-  const d = new Date(ts + "Z"); d.setUTCMinutes(d.getUTCMinutes() + m);
-  return d.toISOString().slice(0, 19);
-};
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+// ------------------------------------------------------------------ pages
+function route() {
+  const h = location.hash.slice(1);
+  state.page = Object.hasOwn(PAGES, h) ? h : "overview";
+  document.querySelectorAll("[data-view]").forEach((s) => { s.hidden = s.dataset.view !== state.page; });
+  document.querySelectorAll("nav a").forEach((a) => (a.hash === `#${state.page}` ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
+  [$("page-title").textContent, $("page-sub").textContent] = PAGES[state.page];
+  $("timebar").hidden = !timed();
+  renderBadge();
+  if (state.page === "overview" && state.mins) { state.mins = 0; loadView().catch(showError); }
+  if (state.page === "overview" || state.page === "map") placeMap();
+  if (state.page === "overview" && state.trend) drawTrend();
+  renderMap();
+  if (timed()) renderDetail();
+  window.scrollTo(0, 0);
+}
+function renderBadge() {
+  const m = timed() ? state.mins : 0, b = $("mode-badge");
+  b.className = `badge ${m > 0 ? "forecast" : m < 0 ? "past" : "live"}`;
+  b.textContent = m > 0 ? `Forecast +${m} min` : m < 0 ? `History −${-m} min` : "Live";
+}
 
 // ------------------------------------------------------------------ map
-const map = L.map("map", { zoomControl: true }).setView([34.1, -118.35], 11);
-L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-  maxZoom: 18, attribution: "&copy; OpenStreetMap contributors",
+const map = L.map("map").setView([34.12, -118.32], 12);
+// OpenStreetMap tiles, muted (and inverted in dark mode) by style.css so the sensors stand out
+const isDark = () => { const t = document.documentElement.dataset.theme; return t ? t === "dark" : matchMedia("(prefers-color-scheme: dark)").matches; };
+L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
 }).addTo(map);
-
-function drawLegend() {
-  const c = COLOR();
-  document.getElementById("map-legend").innerHTML = LEVELS.map((l) =>
-    `<span><i class="dot ${l}"></i>${LEVEL_LABEL[l]}</span>`).join("") +
-    `<span>⚠ synthetic incident</span>`;
-  return c;
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => renderMap());
+// one Leaflet map, shown on the overview or on its own page
+function placeMap() {
+  const host = $(state.page === "overview" ? "map-overview" : "map-full");
+  if ($("map").parentElement !== host) host.prepend($("map"));
+  setTimeout(() => { map.invalidateSize(); fitMap(); }, 0);
 }
-
+function fitMap() {
+  const pts = Object.values(state.meta).map((m) => [m.lat, m.lon]);
+  if (pts.length) map.fitBounds(pts, { padding: [36, 36] });
+}
 function renderMap() {
-  const c = COLOR();
-  const fut = state.viewKind === "forecast";
-  document.querySelector(".map-card").classList.toggle("forecast", fut);
-  const byId = Object.fromEntries(state.view.map((v) => [v.sensor_id, v]));
+  const c = colors(), byId = Object.fromEntries(state.view.map((v) => [v.sensor_id, v]));
   for (const [sid, m] of Object.entries(state.meta)) {
-    const v = byId[sid];
-    const lvl = v ? v.level || "unknown" : "unknown";
-    const style = { radius: v && (lvl === "heavy" || lvl === "severe") ? 9 : 7, weight: 2,
-                    color: v && v.incident_flag ? "#6250d6" : css("--surface"),
-                    fillColor: c[lvl], fillOpacity: 0.95, dashArray: fut ? "3 3" : null };
+    const v = byId[sid], l = lv(v?.level), sel = sid === state.selected;
+    const showSel = sel && state.page !== "overview";
+    const style = { radius: showSel ? 11 : v && congested(v) ? 8 : 6, weight: showSel ? 4 : 1.5, fillColor: c[l], fillOpacity: 1,
+                    color: showSel ? css("--ink") : v?.incident_flag ? "#6250d6" : css("--surface"), dashArray: state.mins > 0 ? "3 3" : null };
     let mk = state.markers[sid];
     if (!mk) {
-      mk = L.circleMarker([m.lat, m.lon], style).addTo(map);
-      mk.on("click", () => selectSensor(sid));
-      state.markers[sid] = mk;
-    } else mk.setStyle(style);
-    const speed = v && v.speed_mph != null ? `${v.speed_mph.toFixed(1)} mph` : "no reading";
-    mk.bindTooltip(`<b>Sensor ${sid}</b>${fut ? " · forecast" : ""}<br>${LEVEL_LABEL[lvl]} · ${speed}` +
-      `<br>free-flow ${Number(m.free_flow_mph).toFixed(1)} mph${v && v.delay_s != null ? ` · delay ${v.delay_s > 0 ? "+" : ""}${Math.round(v.delay_s)} s` : ""}` +
-      `${v && v.incident_flag ? "<br>⚠ synthetic incident" : ""}`);
+      mk = state.markers[sid] = L.circleMarker([m.lat, m.lon], style).addTo(map).bindTooltip("");
+      mk.on("click", () => { selectSensor(sid); if (state.page === "overview") location.hash = "map"; });
+    } else mk.setStyle(style).setRadius(style.radius);
+    mk.setTooltipContent(`<b>Sensor ${esc(sid)}</b><br>${LEVEL_LABEL[l]} · ${v?.speed_mph != null ? fmtMph(v.speed_mph) : "no reading"}${v?.incident_flag ? "<br>Synthetic incident" : ""}`);
   }
+  for (const l of ["moderate", "heavy", "severe"]) for (const v of state.view) if (v.level === l) state.markers[v.sensor_id]?.bringToFront();
+  state.markers[state.selected]?.bringToFront();
 }
 
-// ------------------------------------------------------------------ summary + table
-function renderSummary(summary) {
-  const s = summary || { by_level: {}, total_km: 0, pct_congested: 0, incidents: 0 };
-  document.getElementById("pct").textContent = `${(s.pct_congested || 0).toFixed(1)}%`;
-  document.getElementById("km-total").textContent = `${(s.congested_km || 0).toFixed(1)} of ${s.total_km} km monitored`;
-  document.getElementById("incidents").textContent = s.incidents ?? 0;
-  document.getElementById("level-list").innerHTML = LEVELS.filter((l) => s.by_level[l]).map((l) =>
-    `<li><i class="dot ${l}"></i>${LEVEL_LABEL[l]}<span class="km">${s.by_level[l].count} · ${s.by_level[l].km.toFixed(1)} km</span></li>`).join("");
+// ------------------------------------------------------------------ overview
+function renderOverview() {
+  const d = state.latest, s = d.summary, n = (l) => s.by_level[l]?.count || 0, pct = s.pct_congested || 0;
+  $("headline").textContent = pct < 5 ? "Traffic is flowing freely" : pct < 15 ? "Mostly clear, with some slow spots" : pct < 30 ? "Congestion on several segments" : "Widespread congestion";
+  $("pct").textContent = `${pct.toFixed(0)}%`;
+  $("km-total").textContent = `${(s.congested_km || 0).toFixed(1)} of ${s.total_km.toFixed(1)} km`;
+  $("n-cong").textContent = `${n("heavy") + n("severe")} / ${d.sensors.length}`;
+  $("incidents").textContent = s.incidents ?? 0;
+  const top = d.sensors.filter((v) => v.delay_s != null).sort(byDelay);
+  $("worst").textContent = fmtDelay(top[0]?.delay_s);
+  const shown = LEVELS.filter((l) => s.by_level[l]);
+  $("dist").innerHTML = shown.map((l) => `<i class="${l}" style="flex:${s.by_level[l].km}" title="${LEVEL_LABEL[l]}: ${s.by_level[l].km.toFixed(1)} km"></i>`).join("");
+  $("level-list").innerHTML = shown.map((l) => `<li title="${s.by_level[l].km.toFixed(1)} km"><i class="dot ${l}"></i><span>${LEVEL_LABEL[l]}</span><span>${s.by_level[l].count}</span></li>`).join("");
+  const worst = top.filter(congested).slice(0, 5), max = Math.max(1, worst[0]?.delay_s || 0);
+  $("top-roads").innerHTML = worst.map((v) =>
+    `<li><button type="button" data-sid="${esc(v.sensor_id)}" class="${lv(v.level)}"><span>Sensor ${esc(v.sensor_id)} <small style="display:inline">${LEVEL_LABEL[lv(v.level)]}, ${fmtMph(v.speed_mph)}</small><span class="meter"><i style="width:${Math.max(2, v.delay_s / max * 100)}%"></i></span></span><b>${fmtDelay(v.delay_s)}</b></button></li>`
+  ).join("") || `<li class="muted">No heavy or severe congestion now.</li>`;
+}
+const pastPct = new Map();   // slot -> % congested (past slots never change)
+async function loadTrend() {
+  const asOf = state.latest.as_of; if (!asOf) return;
+  const slots = Array.from({ length: 12 }, (_, i) => addMin(asOf, -180 + i * 15)), hs = [15, 30, 60];
+  const [fc] = await Promise.all([Promise.all(hs.map((h) => api(`/forecast?horizon=${h}`))),
+    ...slots.filter((ts) => !pastPct.has(ts)).map(async (ts) => {
+      try { const h = await api(`/history?ts=${ts}`); if (h.sensors.length) pastPct.set(ts, h.summary.pct_congested); } catch (e) { console.warn(e); }
+    })]);
+  const now = state.latest.summary.pct_congested || 0;
+  state.trend = [...slots.filter((ts) => pastPct.has(ts)).map((ts) => ({ ts, v: pastPct.get(ts) })), { ts: asOf, v: now, now: true },
+                 ...fc.filter((f) => f.available && f.target_ts > asOf).map((f) => ({ ts: f.target_ts, v: f.summary.pct_congested, fut: true }))];
+  const f30 = fc[1].available ? fc[1].summary.pct_congested : null;
+  $("outlook-line").textContent = f30 == null ? "" : Math.abs(f30 - now) < 2 ? "Little change is forecast over the next 30 minutes." : `Forecast to ${f30 > now ? "rise" : "ease"} to ${f30.toFixed(0)}% within 30 minutes.`;
+  if (state.page === "overview") drawTrend();
+}
+function drawTrend() {
+  const el = $("trend"), p = state.trend.map((q) => ({ ...q, t: Date.parse(q.ts + "Z") }));
+  if (p.length < 2) { el.innerHTML = `<p class="muted">Not enough data yet.</p>`; return; }
+  const W = Math.max(280, el.clientWidth), H = 270, l = 40, r = 44, t = 20, b = 28;
+  const step = [5, 10, 20, 25].find((k) => k * 4 >= Math.max(...p.map((q) => q.v))) || 25, max = step * 4;
+  const t0 = p[0].t, t1 = p[p.length - 1].t, x = (v) => l + (v - t0) / (t1 - t0) * (W - l - r), y = (v) => t + (1 - v / max) * (H - t - b);
+  const past = p.filter((q) => !q.fut), now = past[past.length - 1], fut = [now, ...p.filter((q) => q.fut)], end = p[p.length - 1];
+  const d = (list) => list.map((q, i) => `${i ? "L" : "M"}${x(q.t).toFixed(1)} ${y(q.v).toFixed(1)}`).join("");
+  const label = (q, text, anchor) => `<text x="${x(q.t) + (anchor === "start" ? 9 : 0)}" y="${y(q.v) + (anchor === "start" ? 4 : -12)}" text-anchor="${anchor}" style="fill:var(--ink);font-weight:700">${text}</text>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Share of congested road over the last 3 hours and forecast">
+    <defs><linearGradient id="fade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--series-1)" stop-opacity=".35"/><stop offset="1" stop-color="var(--series-1)" stop-opacity="0"/></linearGradient></defs>
+    ${[0, 1, 2, 3, 4].map((i) => `<line x1="${l}" x2="${W - r}" y1="${y(i * step)}" y2="${y(i * step)}" stroke="var(--grid)"/><text x="${l - 10}" y="${y(i * step) + 4}" text-anchor="end">${i * step}%</text>`).join("")}
+    ${p.filter((q) => (t0 - q.t) % 36e5 === 0 || q.now).map((q) => `<text x="${x(q.t)}" y="${H - 6}" text-anchor="middle">${q.now ? "Now" : fmtTime(q.ts)}</text>`).join("")}
+    <path d="${d(past)}L${x(now.t)} ${y(0)}L${x(past[0].t)} ${y(0)}Z" fill="url(#fade)"/>
+    <line x1="${x(now.t)}" x2="${x(now.t)}" y1="${t}" y2="${H - b}" stroke="var(--axis)"/>
+    <path d="${d(past)}" fill="none" stroke="var(--series-1)" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="${d(fut)}" fill="none" stroke="var(--series-1)" stroke-width="2.5" stroke-dasharray="5 5"/>
+    ${fut.slice(1).map((q) => `<circle cx="${x(q.t)}" cy="${y(q.v)}" r="4.5" fill="var(--surface)" stroke="var(--series-1)" stroke-width="2"/>`).join("")}
+    <circle cx="${x(now.t)}" cy="${y(now.v)}" r="6" fill="var(--series-1)" stroke="var(--surface)" stroke-width="2"/>
+    <text x="${x(now.t) + 12}" y="${y(now.v) + 22}" style="fill:var(--ink);font-weight:700">${now.v.toFixed(0)}%</text>${end.fut ? label(end, `${end.v.toFixed(0)}%`, "start") : ""}
+    <line class="cross" y1="${t}" y2="${H - b}" stroke="var(--ink-2)" visibility="hidden"/></svg><div class="tip" hidden></div>
+    <div class="keys"><span><i style="color:var(--series-1)"></i>Measured</span>${end.fut ? `<span><i style="color:var(--series-1);border-top-style:dashed"></i>XGBoost forecast</span>` : ""}</div>`;
+  hover(el, p, x, W, (q) => `<b>${fmtTime(q.ts)}${q.fut ? " forecast" : ""}</b><br>${q.v.toFixed(1)}% congested`);
 }
 
-function freeFlowTT(m) { return m.segment_length_m / (m.free_flow_mph * MPS); }
-
+// ------------------------------------------------------------------ roads table
 function renderTable() {
-  const c = COLOR();
-  const showAll = document.getElementById("show-all").checked;
-  const q = document.getElementById("search").value.trim();
-  const rows = state.view
-    .filter((v) => state.meta[v.sensor_id])
-    .filter((v) => showAll || v.level === "heavy" || v.level === "severe")
-    .filter((v) => !q || v.sensor_id.includes(q))
-    .sort((a, b) => (b.delay_s ?? -1e9) - (a.delay_s ?? -1e9));
-  const tb = document.querySelector("#roads tbody");
-  if (!rows.length) {
-    tb.innerHTML = `<tr><td colspan="6" class="muted">No ${showAll ? "" : "heavy or severe "}segments ${state.viewKind === "forecast" ? "forecast" : "right now"}.</td></tr>`;
-    return;
-  }
-  tb.innerHTML = rows.map((v) => {
-    const m = state.meta[v.sensor_id];
-    const ff = freeFlowTT(m);
-    const max = Math.max(ff, v.expected_tt_s || 0, v.travel_time_s || 0) * 1.05 || 1;
-    const bar = (val, lvl) => `<div class="bar"><i style="width:${Math.min(100, (val || 0) / max * 100)}%;background:${c[lvl]}"></i></div>`;
-    const lvl = v.level || "unknown";
-    const delay = v.delay_s == null ? "–" : `${v.delay_s > 0 ? "+" : ""}${Math.round(v.delay_s)} s`;
-    return `<tr data-sid="${esc(v.sensor_id)}" class="${v.sensor_id === state.selected ? "selected" : ""}">
-      <td><div class="seg-name">Sensor ${esc(v.sensor_id)} ${v.incident_flag ? '<span class="tag synthetic">⚠ synthetic incident</span>' : ""}</div>
-          <div class="seg-sub">${m.lat.toFixed(4)}, ${m.lon.toFixed(4)} · ${LEVEL_LABEL[lvl]}</div></td>
-      <td class="num">${Math.round(m.segment_length_m)} m</td>
-      <td class="num">${fmtS(ff)}<div class="seg-sub">${Number(m.free_flow_mph).toFixed(1)} mph</div></td>
-      <td class="num">${fmtS(v.expected_tt_s)}${bar(v.expected_tt_s, "free")}</td>
-      <td class="num">${fmtS(v.travel_time_s)} <span class="seg-sub">${v.speed_mph != null ? v.speed_mph.toFixed(0) + " mph" : ""}</span>${bar(v.travel_time_s, lvl)}</td>
-      <td class="num"><span class="delay ${lvl}">${delay}</span></td></tr>`;
-  }).join("");
-  tb.querySelectorAll("tr[data-sid]").forEach((tr) => tr.addEventListener("click", () => selectSensor(tr.dataset.sid)));
+  const q = $("search").value.trim();
+  const rows = state.view.filter((v) => state.meta[v.sensor_id] && (state.filter === "all" || congested(v)) && (!q || v.sensor_id.includes(q))).sort(byDelay);
+  document.querySelector("#roads tbody").innerHTML = rows.map((v) =>
+    `<tr data-sid="${esc(v.sensor_id)}" class="${v.sensor_id === state.selected ? "selected" : ""}">
+      <td><button type="button">Sensor ${esc(v.sensor_id)}</button><small>${Math.round(state.meta[v.sensor_id].segment_length_m)} m${v.incident_flag ? " · synthetic incident" : ""}</small></td>
+      <td>${pill(v.level)}</td><td class="num">${fmtMph(v.speed_mph)}</td><td class="num">${fmtS(v.expected_tt_s)}</td>
+      <td class="num">${fmtS(v.travel_time_s)}</td><td class="num"><b>${fmtDelay(v.delay_s)}</b></td></tr>`
+  ).join("") || `<tr><td colspan="6" class="muted">No matching segments.</td></tr>`;
 }
 
-// ------------------------------------------------------------------ chart
-let chart;
-async function renderChart() {
-  const sid = state.selected;
+// ------------------------------------------------------------------ sensor detail + chart
+function selectSensor(sid) { state.selected = sid; renderMap(); renderTable(); renderDetail(); }
+
+async function renderDetail() {
+  const sid = state.selected, seq = ++state.detailSeq;
   if (!sid) return;
-  document.getElementById("chart-title").textContent = `Sensor ${sid}`;
-  const h = await api(`/history?sensor_id=${encodeURIComponent(sid)}`);
-  const m = state.meta[sid];
-  const pts = h.points || [];
-  const fc = h.forecast || [];
-  const labels = pts.map((p) => p.ts).concat(fc.map((f) => f.target_ts));
-  const actual = pts.map((p) => p.travel_time_s).concat(fc.map(() => null));
-  const expected = pts.map((p) => p.expected_tt_s).concat(fc.map((f) => f.expected_tt_s));
-  const freeflow = labels.map(() => (m ? freeFlowTT(m) : null));
-  const forecast = pts.map((p, i) => (i === pts.length - 1 ? p.travel_time_s : null)).concat(fc.map((f) => f.travel_time_s));
-  const levelsByIdx = pts.map((p) => p.level).concat(fc.map((f) => f.level));
-  const ink2 = css("--ink-2"), grid = css("--grid"), muted = css("--muted");
-  const s1 = css("--series-1"), s2 = css("--series-2");
-  const data = {
-    labels,
-    datasets: [
-      { label: "Actual", data: actual, borderColor: s1, backgroundColor: s1, borderWidth: 2, pointRadius: 2.5, pointHoverRadius: 5, tension: 0.2 },
-      { label: "Forecast", data: forecast, borderColor: s1, backgroundColor: css("--surface"), borderDash: [6, 4], borderWidth: 2,
-        pointRadius: 4, pointBorderWidth: 2, spanGaps: true },
-      { label: "Expected (usual)", data: expected, borderColor: s2, borderWidth: 2, pointRadius: 0, tension: 0.2 },
-      { label: "Free-flow", data: freeflow, borderColor: muted, borderWidth: 1.5, borderDash: [2, 3], pointRadius: 0 },
-    ],
-  };
-  const options = {
-    responsive: true, maintainAspectRatio: false, animation: false,
-    interaction: { mode: "index", intersect: false },
-    plugins: {
-      legend: { position: "bottom", labels: { color: ink2, boxWidth: 18, usePointStyle: false } },
-      tooltip: { callbacks: {
-        title: (items) => { const i = items[0].dataIndex; return `${labels[i].replace("T", " ")}${i >= pts.length ? " (forecast)" : ""}`; },
-        afterTitle: (items) => LEVEL_LABEL[levelsByIdx[items[0].dataIndex] || "unknown"],
-        label: (it) => (it.raw == null ? null : `${it.dataset.label}: ${Math.round(it.raw)} s`),
-      } },
-    },
-    scales: {
-      x: { ticks: { color: muted, maxTicksLimit: 8, callback: (v) => fmtTime(labels[v]) }, grid: { display: false } },
-      y: { beginAtZero: true, title: { display: true, text: "seconds", color: muted }, ticks: { color: muted }, grid: { color: grid } },
-    },
-  };
-  if (chart) { chart.data = data; chart.options = options; chart.update(); }
-  else chart = new Chart(document.getElementById("chart"), { type: "line", data, options });
-}
-
-function selectSensor(sid) {
-  state.selected = sid;
-  renderTable();
-  renderChart().catch(console.error);
-}
-
-// ------------------------------------------------------------------ timeline
-function sliderMinutes() {
-  const v = Number(document.getElementById("timeline").value);
-  return v > 0 ? FUTURE[v] : v * 5;
-}
-
-function drawTicks() {
-  const el = document.getElementById("ticks");
-  const input = document.getElementById("timeline");
-  const min = Number(input.min), max = Number(input.max);
-  const marks = [[-12, "-60"], [-9, "-45"], [-6, "-30"], [-3, "-15"], [0, "Now"], [1, "+15"], [2, "+30"], [3, "+60"]];
-  el.style.position = "relative"; el.style.height = "16px";
-  el.innerHTML = marks.map(([v, t]) =>
-    `<span class="${v > 0 ? "future" : ""}" style="position:absolute;left:${(v - min) / (max - min) * 100}%;transform:translateX(${v === min ? "0" : v === max ? "-100%" : "-50%"})">${t}</span>`).join("");
-}
-
-async function loadView() {
-  const mins = sliderMinutes();
-  const badge = document.getElementById("mode-badge");
-  const asOf = state.latest?.as_of;
-  let view, summary, label;
-  if (mins === 0 || !asOf) {
-    view = state.latest?.sensors || []; summary = state.latest?.summary; state.viewKind = "now";
-    badge.className = "badge live"; badge.textContent = "LIVE"; label = `Now (${fmtTime(asOf)})`;
-  } else if (mins < 0) {
-    const ts = addMin(asOf, mins);
-    const h = await api(`/history?ts=${ts}`);
-    view = h.sensors; summary = h.summary; state.viewKind = "past";
-    badge.className = "badge past"; badge.textContent = "HISTORY"; label = `${mins} min (${fmtTime(ts)})`;
-  } else {
-    const f = await api(`/forecast?horizon=${mins}`);
-    view = f.items || []; summary = f.summary; state.viewKind = "forecast";
-    badge.className = "badge forecast"; badge.textContent = `FORECAST +${mins} min`;
-    label = f.available ? `+${mins} min (${fmtTime(f.target_ts)}) · ${f.model}` : "forecast not available yet";
+  const boxes = [...document.querySelectorAll("[data-detail]")];
+  try {
+    const h = await api(`/history?sensor_id=${encodeURIComponent(sid)}`);
+    if (seq !== state.detailSeq) return;
+    const now = state.latest?.sensors.find((s) => s.sensor_id === sid) || {}, m = state.meta[sid] || {}, fc = h.forecast || [];
+    for (const box of boxes) {
+      box.innerHTML = `<div class="card-head"><h2>Sensor ${esc(sid)}</h2>${pill(now.level)}</div>
+        <div class="facts"><div><span>Speed now</span><b>${fmtMph(now.speed_mph)}</b></div><div><span>Free-flow speed</span><b>${fmtMph(m.free_flow_mph)}</b></div>
+        <div><span>Travel time now</span><b>${fmtS(now.travel_time_s)}</b></div><div><span>Delay</span><b>${fmtDelay(now.delay_s)}</b></div></div>
+        <h2>Travel time</h2><p class="muted">Seconds, last 6 hours and forecast</p><div class="plot"></div>
+        <ul class="next">${fc.map((f) => `<li><span>+${f.horizon_min} min (${fmtTime(f.target_ts)})</span><span>${pill(f.level)} · ${fmtS(f.travel_time_s)}</span></li>`).join("") || `<li class="muted">No forecast for this slot yet.</li>`}</ul>`;
+      if (box.offsetParent) drawChart(box.querySelector(".plot"), h.points || [], fc, m);
+    }
+  } catch (err) {
+    if (seq === state.detailSeq) boxes.forEach((b) => { b.innerHTML = `<p class="muted">Could not load sensor ${esc(sid)}: ${esc(err.message)}</p>`; });
   }
+}
+
+function drawChart(el, pts, fc, m) {
+  const W = Math.max(280, el.clientWidth), H = 250, l = 38, r = 12, t = 12, b = 28;
+  const past = pts.map((p) => ({ ...p, t: Date.parse(p.ts + "Z") }));
+  const future = fc.map((f) => ({ ...f, ts: f.target_ts, t: Date.parse(f.target_ts + "Z"), fut: true }));
+  const all = [...past, ...future], last = past[past.length - 1];
+  if (all.length < 2) { el.innerHTML = `<p class="muted">Not enough data yet.</p>`; return; }
+  const ff = m.segment_length_m / (m.free_flow_mph * MPS);
+  const top = Math.max(1, ...all.flatMap((p) => [p.travel_time_s || 0, p.expected_tt_s || 0]), ff || 0);
+  const mag = 10 ** Math.floor(Math.log10(top / 4)), step = [1, 2, 5, 10].map((k) => k * mag).find((k) => k * 4 >= top), max = step * 4;
+  const t0 = all[0].t, t1 = all[all.length - 1].t;
+  const x = (v) => l + (v - t0) / (t1 - t0) * (W - l - r), y = (v) => t + (1 - v / max) * (H - t - b);
+  const line = (list, key, color, extra = "") => {
+    let pen = false;
+    const d = list.map((p) => {
+      if (p[key] == null) { pen = false; return ""; }
+      const s = `${pen ? "L" : "M"}${x(p.t).toFixed(1)} ${y(p[key]).toFixed(1)}`; pen = true; return s;
+    }).join("");
+    return `<path d="${d}" fill="none" stroke="var(--${color})" stroke-width="2" stroke-linejoin="round" ${extra}/>`;
+  };
+  const five = [0, 1, 2, 3, 4];
+  const grid = five.map((i) => `<line x1="${l}" x2="${W - r}" y1="${y(i * step)}" y2="${y(i * step)}" stroke="var(--grid)"/><text x="${l - 8}" y="${y(i * step) + 4}" text-anchor="end">${+(i * step).toFixed(1)}</text>`).join("");
+  const xt = five.map((i) => { const v = t0 + (t1 - t0) * i / 4; return `<text x="${x(v)}" y="${H - 6}" text-anchor="${i === 0 ? "start" : i === 4 ? "end" : "middle"}">${new Date(v).toISOString().slice(11, 16)}</text>`; }).join("");
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Travel time over the last 6 hours and forecast">${grid}${xt}
+    ${future.length && last ? `<rect x="${x(last.t)}" y="${t}" width="${x(t1) - x(last.t)}" height="${H - t - b}" fill="var(--accent-soft)"/>` : ""}
+    ${Number.isFinite(ff) ? `<line x1="${l}" x2="${W - r}" y1="${y(ff)}" y2="${y(ff)}" stroke="var(--unknown)" stroke-width="1.5" stroke-dasharray="2 4"/>` : ""}
+    ${line(all, "expected_tt_s", "series-2")}${line(past, "travel_time_s", "series-1")}
+    ${future.length ? line(last ? [last, ...future] : future, "travel_time_s", "series-1", 'stroke-dasharray="5 4"') : ""}
+    ${future.filter((p) => p.travel_time_s != null).map((p) => `<circle cx="${x(p.t)}" cy="${y(p.travel_time_s)}" r="4" fill="var(--surface)" stroke="var(--series-1)" stroke-width="2"/>`).join("")}
+    <line class="cross" y1="${t}" y2="${H - b}" stroke="var(--axis)" visibility="hidden"/></svg><div class="tip" hidden></div>
+    <div class="keys"><span><i style="color:var(--series-1)"></i>Actual</span>${future.length ? `<span><i style="color:var(--series-1);border-top-style:dashed"></i>Forecast</span>` : ""}<span><i style="color:var(--series-2)"></i>Usual</span><span><i style="color:var(--unknown);border-top-style:dotted"></i>Free-flow</span></div>`;
+  hover(el, all, x, W, (p) => `<b>${fmtTime(p.ts)}${p.fut ? " forecast" : ""}</b> · ${LEVEL_LABEL[lv(p.level)]}<br>Travel time ${fmtS(p.travel_time_s)}<br>Usual ${fmtS(p.expected_tt_s)}`);
+}
+
+function hover(el, pts, x, W, html) {
+  const svg = el.querySelector("svg"), tip = el.querySelector(".tip"), cross = el.querySelector(".cross");
+  svg.addEventListener("pointermove", (e) => {
+    const box = svg.getBoundingClientRect(), px = (e.clientX - box.left) / box.width * W;
+    const p = pts.reduce((a, c) => (Math.abs(x(c.t) - px) < Math.abs(x(a.t) - px) ? c : a));
+    cross.setAttribute("x1", x(p.t)); cross.setAttribute("x2", x(p.t)); cross.setAttribute("visibility", "visible");
+    tip.hidden = false; tip.innerHTML = html(p);
+    const left = x(p.t) / W * box.width;
+    tip.style.left = `${Math.max(0, left > box.width / 2 ? left - tip.offsetWidth - 12 : left + 12)}px`;
+  });
+  svg.addEventListener("pointerleave", () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); });
+}
+
+// ------------------------------------------------------------------ timeframe
+async function loadView() {
+  const asOf = state.latest?.as_of, m = state.mins, seq = ++state.viewSeq;
+  press($("times"), (b) => Number(b.dataset.m) === m);
+  renderBadge();
+  let view = state.latest?.sensors || [], label = `Measured at ${fmtTime(asOf)}`;
+  if (m < 0 && asOf) {
+    const ts = addMin(asOf, m);
+    view = (await api(`/history?ts=${ts}`)).sensors; label = `Measured at ${fmtTime(ts)}`;
+  } else if (m > 0) {
+    const f = await api(`/forecast?horizon=${m}`);
+    view = f.items || []; label = f.available ? `XGBoost forecast for ${fmtTime(f.target_ts)}` : "Forecast not available yet";
+  }
+  if (seq !== state.viewSeq) return;
   state.view = view;
-  document.getElementById("view-label").textContent = label;
-  document.getElementById("table-when").textContent = state.viewKind === "now" ? "· live" : `· ${label}`;
-  renderSummary(summary);
-  renderMap();
-  renderTable();
+  $("view-label").textContent = label;
+  renderMap(); renderTable();
 }
 
-// ------------------------------------------------------------------ alerts + chat
-async function loadAlerts() {
-  const a = await api("/alerts?limit=30");
-  const ul = document.getElementById("alerts");
-  if (!a.alerts.length) { ul.innerHTML = `<li class="muted">No alerts yet.</li>`; return; }
-  ul.innerHTML = a.alerts.map((x) => {
-    const when = new Date(Number(String(x.sk).split("#")[0])).toLocaleTimeString();
-    return `<li class="${esc(x.severity)}"><div class="when">${esc(when)} · ${esc((x.severity || "").toUpperCase())}${x.sent ? " · emailed" : ""}</div>${esc(x.message)}</li>`;
-  }).join("");
+// ------------------------------------------------------------------ alerts
+function alertHtml(x) {
+  const when = new Date(Number(String(x.sk).split("#")[0])).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return `<li><i class="dot ${lv(x.severity)}"></i><div><div class="when"><b>${LEVEL_LABEL[lv(x.severity)]}</b> · ${esc(when)}</div><p>${esc(x.message)}</p></div></li>`;
+}
+function renderAlerts() {
+  const none = `<li class="muted">No alerts.</li>`;
+  $("top-alerts").innerHTML = state.alerts.slice(0, 3).map(alertHtml).join("") || none;
+  $("alerts-list").innerHTML = state.alerts.filter((a) => state.alertFilter === "all" || a.severity === state.alertFilter).map(alertHtml).join("") || none;
 }
 
-function addMsg(role, text, extra) {
-  const div = document.createElement("div");
-  div.className = `msg ${role}`;
-  div.textContent = text;
-  if (extra) { const s = document.createElement("span"); s.className = "tools"; s.textContent = extra; div.appendChild(s); }
-  const log = document.getElementById("chat-log");
-  log.appendChild(div); log.scrollTop = log.scrollHeight;
+// ------------------------------------------------------------------ assistant
+// Small Markdown subset for replies. Everything is escaped before any tag is added.
+function markdown(src) {
+  const inline = (s) => esc(s).replace(/&lt;br ?\/?&gt;/g, "<br>").replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\*([^*\s][^*]*)\*/g, "<i>$1</i>").replace(/`([^`]+)`/g, "<code>$1</code>");
+  const isItem = (s) => /^([-*•]|\d+\.)\s/.test(s.trim()), out = [], lines = String(src ?? "").split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const s = lines[i].trim();
+    if (!s) continue;
+    const block = [];
+    if (s.startsWith("|")) {
+      for (; i < lines.length && lines[i].trim().startsWith("|"); i++) block.push(lines[i].trim().replace(/^\||\|$/g, "").split("|"));
+      i--;
+      const rows = block.filter((r) => !r.every((c) => /^[\s:-]+$/.test(c)));
+      out.push(`<div class="tbl"><table>${rows.map((r, k) => `<tr>${r.map((c) => (k ? `<td>${inline(c.trim())}</td>` : `<th>${inline(c.trim())}</th>`)).join("")}</tr>`).join("")}</table></div>`);
+    } else if (isItem(s)) {
+      for (; i < lines.length && isItem(lines[i]); i++) block.push(lines[i].trim().replace(/^([-*•]|\d+\.)\s+/, ""));
+      i--;
+      out.push(`<ul>${block.map((c) => `<li>${inline(c)}</li>`).join("")}</ul>`);
+    } else out.push(`<p>${/^#+\s/.test(s) ? `<b>${inline(s.replace(/^#+\s/, ""))}</b>` : inline(s)}</p>`);
+  }
+  return out.join("");
 }
-
-document.getElementById("chat-form").addEventListener("submit", async (e) => {
-  e.preventDefault();
-  const input = document.getElementById("chat-input");
-  const msg = input.value.trim() || input.placeholder;
-  input.value = "";
-  addMsg("user", msg);
-  const btn = e.target.querySelector("button"); btn.disabled = true;
+function addMsg(role, html, tools) {
+  const d = document.createElement("div"), log = $("chat-log");
+  d.className = `msg ${role}`;
+  d.innerHTML = html + (tools ? `<span class="tools">${esc(tools)}</span>` : "");
+  log.appendChild(d); log.scrollTop = log.scrollHeight;
+  return d;
+}
+const askBtn = document.querySelector("#chat-form button");
+async function ask(msg) {
+  if (!msg || askBtn.disabled) return;
+  askBtn.disabled = true; $("chips").hidden = true;
+  addMsg("user", esc(msg));
+  const wait = addMsg("bot", "Checking the traffic data…");
   try {
     const r = await api("/agent/chat", { method: "POST", headers: { "Content-Type": "application/json" },
                                           body: JSON.stringify({ message: msg, history: state.chat.slice(-6) }) });
-    const tools = (r.tool_calls || []).map((t) => `${t.name}(${JSON.stringify(t.args)})`).join(", ");
-    addMsg("bot", r.answer || r.error || "(no answer)", tools ? `Tool calls: ${tools}` : "No tool calls");
-    document.getElementById("chat-provider").textContent = r.provider ? `LLM: ${r.provider}` : "";
+    wait.remove();
+    addMsg("bot", markdown(r.answer || r.error || "(no answer)"), r.tool_calls?.length ? `Data used: ${r.tool_calls.map((t) => `${t.name}(${JSON.stringify(t.args)})`).join(", ")}` : "");
     state.chat.push({ role: "user", content: msg }, { role: "assistant", content: r.answer || "" });
-  } catch (err) { addMsg("bot", `Error: ${err.message}`); }
-  finally { btn.disabled = false; }
-});
+  } catch (err) {
+    wait.remove(); addMsg("bot", `<p>The assistant could not answer (${esc(err.message)}). Try again in a minute.</p>`);
+  } finally { askBtn.disabled = false; }
+}
 
 // ------------------------------------------------------------------ refresh loop
 async function refresh() {
   try {
     state.latest = await api("/latest");
     state.tick = state.latest.tick_seconds || CFG.tickSeconds || 300;
-    document.getElementById("as-of").textContent = (state.latest.as_of || "–").replace("T", " ");
-    await loadView();
-    if (!state.selected && state.view.length) {
-      const worst = [...state.view].sort((a, b) => (b.delay_s ?? -1e9) - (a.delay_s ?? -1e9))[0];
-      state.selected = worst.sensor_id;
-    }
-    await Promise.all([renderChart(), loadAlerts()]);
-    document.getElementById("refresh-note").textContent = `auto-refresh every ${Math.max(5, state.tick)} s`;
-  } catch (err) {
-    console.error(err);
-    document.getElementById("refresh-note").textContent = `API error: ${err.message}`;
-  }
+    $("as-of").textContent = (state.latest.as_of || "–").replace("T", " ").slice(0, 16);
+    if (!state.selected) state.selected = [...state.latest.sensors].sort(byDelay)[0]?.sensor_id || null;
+    renderOverview();
+    await Promise.all([loadView(), loadTrend(), api("/alerts?limit=50").then((a) => { state.alerts = a.alerts; renderAlerts(); })]);
+    if (timed()) renderDetail();
+    showError(null);
+  } catch (err) { showError(err); }
   clearTimeout(state.timer);
-  state.timer = setTimeout(refresh, Math.max(5, state.tick) * 1000);
+  state.timer = setTimeout(refresh, Math.max(5, Math.min(state.tick, 60)) * 1000);
 }
-
 async function init() {
-  drawLegend();
-  drawTicks();
-  if (!API && CFG.mode !== "local") {
-    document.getElementById("refresh-note").textContent = "config.js has no apiBase: run `python tasks.py deploy`";
-  }
-  const s = await api("/sensors");
-  state.meta = Object.fromEntries(s.sensors.map((m) => [m.sensor_id, m]));
-  const pts = s.sensors.map((m) => [m.lat, m.lon]);
-  if (pts.length) map.fitBounds(pts, { padding: [20, 20] });
-  const t0 = new URLSearchParams(location.search).get("t");   // e.g. ?t=2 opens on the +30 min forecast
-  if (t0 !== null) document.getElementById("timeline").value = t0;
-  document.getElementById("timeline").addEventListener("input", () => loadView().catch(console.error));
-  document.getElementById("show-all").addEventListener("change", renderTable);
-  document.getElementById("search").addEventListener("input", renderTable);
-  api("/model").then((r) => {
-    const m = r.model;
-    document.getElementById("model-info").textContent = m
-      ? `XGBoost (${m.trained_on}) · MAE ${Object.entries(m.mae).map(([h, v]) => `+${h}′ ${v}`).join(" · ")} mph`
-      : "no model published: historical-average baseline";
+  if (!API && CFG.mode !== "local") { showError(new Error("config.js has no apiBase: run python tasks.py deploy")); return; }
+  try {
+    const s = await api("/sensors");
+    state.meta = Object.fromEntries(s.sensors.map((m) => [m.sensor_id, m]));
+  } catch (err) { showError(err); setTimeout(init, 10000); return; }
+  fitMap();
+  api("/model").then(({ model: m }) => {
+    $("model-info").innerHTML = m ? `XGBoost, mean test error<br>${Object.entries(m.mae).map(([h, v]) => `+${esc(h)} min: ${Number(v).toFixed(2)} mph`).join("<br>")}` : "Historical average (no model published)";
   }).catch(() => {});
   refresh();
 }
 
-init().catch((err) => { document.getElementById("refresh-note").textContent = `API error: ${err.message}`; });
+$("map-legend").innerHTML = LEVELS.map((l) => `<span><i class="dot ${l}"></i>${LEVEL_LABEL[l]}</span>`).join("") + `<span><i class="ring"></i>Synthetic incident</span>`;
+$("times").innerHTML = TIMES.map((m) => `<button type="button" data-m="${m}" aria-pressed="${m === 0}">${m === 0 ? "Now" : `${m > 0 ? "+" : "−"}${Math.abs(m)} min`}</button>`).join("");
+$("chips").innerHTML = QUESTIONS.map((q) => `<button type="button">${q}</button>`).join("");
+const onButton = (id, fn) => $(id).addEventListener("click", (e) => { const b = e.target.closest("button"); if (b) fn(b); });
+onButton("times", (b) => { state.mins = Number(b.dataset.m); loadView().catch(showError); });
+onButton("filter", (b) => { state.filter = b.dataset.f; press($("filter"), (o) => o === b); renderTable(); });
+onButton("alert-filter", (b) => { state.alertFilter = b.dataset.f; press($("alert-filter"), (o) => o === b); renderAlerts(); });
+onButton("top-roads", (b) => { state.selected = b.dataset.sid; state.mins = 0; location.hash = "map"; loadView().catch(showError); });
+onButton("chips", (b) => ask(b.textContent));
+$("search").addEventListener("input", renderTable);
+document.querySelector("#roads tbody").addEventListener("click", (e) => { const r = e.target.closest("tr[data-sid]"); if (r) selectSensor(r.dataset.sid); });
+$("chat-form").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const v = $("chat-input").value.trim();
+  if (v && !askBtn.disabled) { $("chat-input").value = ""; ask(v); }
+});
+$("theme").addEventListener("click", () => {
+  const root = document.documentElement;
+  root.dataset.theme = isDark() ? "light" : "dark";
+  try { localStorage.setItem("theme", root.dataset.theme); } catch (e) { /* storage blocked */ }
+  renderMap();
+});
+let resizeTimer;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => { if (timed()) renderDetail(); else if (state.page === "overview" && state.trend) drawTrend(); }, 250); });
+window.addEventListener("hashchange", route);
+// ?t=0..3 opens the map on now / +15 / +30 / +60 min
+const t0 = [0, 15, 30, 60][new URLSearchParams(location.search).get("t") ?? -1];
+if (t0 !== undefined) { state.mins = t0; if (!location.hash) location.hash = "map"; }
+addMsg("bot", "<p>Ask me about current congestion, the next hour, or traffic history. I answer from the pipeline's data.</p>");
+route();
+init();

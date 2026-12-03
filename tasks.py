@@ -216,6 +216,8 @@ def _base_params(st: Settings, d: dict) -> dict:
         "LlmProvider": provider,
         "BedrockModelId": st.bedrock_model_id or llm.get("model_id") or "",
         "LlmApiKeySecretName": secret,
+        "LlmBaseUrl": os.environ.get("LLM_BASE_URL", ""),
+        "LlmModel": os.environ.get("LLM_MODEL", ""),
         "UseCloudFront": "true" if os.environ.get("USE_CLOUDFRONT", "false").lower() == "true"
                          and d.get("frontend_cdn") == "cloudfront" else "false",
     }
@@ -393,6 +395,7 @@ def up(args):
 
 
 def main() -> None:
+    sys.stdout.reconfigure(errors="replace")  # Windows consoles (cp1252) cannot print every LLM character
     load_dotenv(ROOT / ".env")
     name, *args = sys.argv[1:] or ["help"]
     if name not in TASKS:

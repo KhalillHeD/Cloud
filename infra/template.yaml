@@ -67,6 +67,14 @@ Parameters:
     Type: String
     Default: ""
     Description: Secrets Manager secret holding an Anthropic/OpenAI key (fallback when Bedrock is blocked)
+  LlmBaseUrl:
+    Type: String
+    Default: ""
+    Description: OpenAI-compatible endpoint used when LlmProvider=openai (empty = OpenAI)
+  LlmModel:
+    Type: String
+    Default: ""
+    Description: Model for the anthropic/openai providers (empty = default in agent/llm.py)
   UseCloudFront:
     Type: String
     Default: "false"
@@ -104,6 +112,8 @@ Globals:
         LLM_PROVIDER: !Ref LlmProvider
         BEDROCK_MODEL_ID: !Ref BedrockModelId
         LLM_API_KEY_SECRET_NAME: !Ref LlmApiKeySecretName
+        LLM_BASE_URL: !Ref LlmBaseUrl
+        LLM_MODEL: !Ref LlmModel
 
 Resources:
   # ---------------------------------------------------------------- shared code

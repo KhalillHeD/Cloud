@@ -4,103 +4,115 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Real-Time Traffic Analytics</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%232a78d6'/%3E%3Cpath d='M5 15l4-5 4 3 6-7' fill='none' stroke='white' stroke-width='2.2'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
         integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="">
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400..800&display=swap">
   <link rel="stylesheet" href="style.css">
+  <script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) { /* storage blocked */ }</script>
   <script src="config.js"></script>
 </head>
 <body>
-<header>
+<aside class="sidebar">
   <div class="brand">
-    <span class="logo" aria-hidden="true">◎</span>
-    <div>
-      <h1>Real-Time Traffic Analytics</h1>
-      <p class="sub">METR-LA loop detectors replayed live · Los Angeles · AWS</p>
-    </div>
+    <svg class="logo" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6"/><path d="M5 15l4-5 4 3 6-7"/></svg>
+    <div><strong>Traffic Analytics</strong><span>Los Angeles · AWS</span></div>
   </div>
-  <div class="status">
-    <span id="mode-badge" class="badge live">LIVE</span>
-    <span class="clock">Replay time <strong id="as-of">–</strong></span>
-    <span class="muted" id="refresh-note"></span>
-  </div>
-</header>
+  <nav aria-label="Main">
+    <a href="#overview"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z"/></svg><span>Overview</span></a>
+    <a href="#map"><svg viewBox="0 0 24 24"><path d="M9 4L3 6.5v13L9 17l6 3 6-2.5v-13L15 7zM9 4v13M15 7v13"/></svg><span>Live map</span></a>
+    <a href="#roads"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Roads</span></a>
+    <a href="#alerts"><svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0112 0v5l2 2H4zM10 21h4"/></svg><span>Alerts</span></a>
+    <a href="#assistant"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z"/></svg><span>Assistant</span></a>
+  </nav>
+  <div class="side-foot"><div class="foot-title">Forecast model</div><div id="model-info">–</div></div>
+</aside>
 
-<main>
-  <section class="left">
-    <div class="card">
-      <div class="card-head"><h2>Timeframe</h2><span class="muted" id="view-label">Now</span></div>
-      <input type="range" id="timeline" min="-12" max="12" step="1" value="0" aria-label="Timeline: past history to forecast">
-      <div class="ticks" id="ticks"></div>
-      <p class="hint">Left of <b>Now</b>: measured history. Right: <span class="fc">forecast</span> (XGBoost, +15 / +30 / +60 min).</p>
+<div class="app">
+  <header>
+    <div><h1 id="page-title">Overview</h1><p id="page-sub"></p></div>
+    <div class="status">
+      <span id="mode-badge" class="badge live">Live</span>
+      <span class="clock">Replay time <strong id="as-of">–</strong></span>
+      <button id="theme" class="icon-btn" type="button" aria-label="Switch light or dark theme" title="Light / dark">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 010 16z" fill="currentColor"/></svg></button>
+    </div>
+  </header>
+  <div id="error" class="error" role="alert" hidden></div>
+
+  <main>
+    <div id="timebar" class="timebar" hidden>
+      <div class="seg" id="times" role="group" aria-label="Time shown"></div>
+      <span class="muted" id="view-label"></span>
     </div>
 
-    <div class="summary">
-      <div class="card stat">
-        <div class="stat-label">Heavy + severe congestion</div>
-        <div class="stat-value" id="pct">–</div>
-        <div class="muted" id="km-total">of – km monitored</div>
-        <ul class="levels" id="level-list"></ul>
+    <section data-view="overview">
+      <div class="hero">
+        <div class="hero-map" id="map-overview"><a class="map-link" href="#map">Open full map</a></div>
+        <div class="hero-side">
+          <div><h2 class="headline" id="headline">Loading traffic…</h2><p id="outlook-line"></p></div>
+          <div class="big"><strong id="pct">–</strong><span>of monitored road is congested<br><em id="km-total"></em></span></div>
+          <div><div id="dist" class="dist"></div><ul id="level-list" class="levels"></ul></div>
+          <dl class="stats">
+            <div><dt>Worst delay</dt><dd id="worst">–</dd></div>
+            <div><dt>Segments congested</dt><dd id="n-cong">–</dd></div>
+            <div><dt>Test incidents</dt><dd id="incidents">–</dd></div>
+          </dl>
+        </div>
       </div>
-      <div class="card stat">
-        <div class="stat-label">Incidents <span class="tag synthetic">synthetic</span></div>
-        <div class="stat-value" id="incidents">–</div>
-        <div class="muted">test events injected by the replay</div>
-        <div class="stat-label model-label">Forecast model</div>
-        <div class="muted" id="model-info">–</div>
+      <div class="lower">
+        <div class="panel"><div class="card-head"><div><h2>Congestion over time</h2><p class="muted">Heavy or severe share of road length, last 3 hours and forecast</p></div></div>
+          <div id="trend" class="plot"></div></div>
+        <div class="panel"><div class="card-head"><h2>Longest delays</h2><a href="#roads">All roads</a></div><ul id="top-roads" class="rows"></ul></div>
       </div>
-    </div>
+      <div class="panel"><div class="card-head"><h2>Latest alerts</h2><a href="#alerts">All alerts</a></div><ul id="top-alerts" class="alerts feed"></ul></div>
+    </section>
 
-    <div class="card table-card">
-      <div class="card-head">
-        <h2>Congested roads <span class="muted" id="table-when"></span></h2>
-        <input id="search" type="search" placeholder="Search sensor…" aria-label="Search sensor">
+    <section data-view="map" hidden>
+      <div class="split">
+        <div class="card map-card" id="map-full"><div id="map" role="region" aria-label="Map of sensors coloured by congestion level"></div>
+          <div class="legend" id="map-legend"></div></div>
+        <div class="card detail" data-detail></div>
       </div>
-      <div class="table-wrap">
-        <table id="roads">
-          <thead><tr>
-            <th>Segment</th><th class="num">Length</th><th class="num">Free-flow</th>
-            <th class="num">Expected</th><th class="num">Actual</th><th class="num">Delay</th>
-          </tr></thead>
-          <tbody></tbody>
-        </table>
+    </section>
+
+    <section data-view="roads" hidden>
+      <div class="split">
+        <div class="card">
+          <div class="card-head wrap">
+            <div class="seg" id="filter" role="group" aria-label="Filter roads">
+              <button type="button" data-f="congested" aria-pressed="true">Congested</button><button type="button" data-f="all" aria-pressed="false">All</button></div>
+            <input id="search" type="search" placeholder="Search sensor ID" aria-label="Search sensor">
+          </div>
+          <div class="table-wrap"><table id="roads">
+            <thead><tr><th>Segment</th><th>Level</th><th class="num">Speed</th><th class="num">Usual time</th><th class="num">Travel time</th><th class="num">Delay</th></tr></thead>
+            <tbody></tbody></table></div>
+        </div>
+        <div class="card detail" data-detail></div>
       </div>
-      <label class="muted show-all"><input type="checkbox" id="show-all"> show all segments</label>
-    </div>
-  </section>
+    </section>
 
-  <section class="right">
-    <div class="card map-card">
-      <div id="map" role="region" aria-label="Map of sensors coloured by congestion level"></div>
-      <div class="legend" id="map-legend"></div>
-    </div>
-    <div class="card chart-card">
-      <div class="card-head">
-        <h2>Travel time: <span id="chart-title">select a segment</span></h2>
-        <span class="muted">last 6 h + forecast</span>
+    <section data-view="alerts" hidden>
+      <div class="card narrow">
+        <div class="card-head wrap"><div class="seg" id="alert-filter" role="group" aria-label="Filter alerts">
+          <button type="button" data-f="all" aria-pressed="true">All</button><button type="button" data-f="severe" aria-pressed="false">Severe</button><button type="button" data-f="heavy" aria-pressed="false">Heavy</button></div>
+          <span class="muted">Written by the AI agent</span></div>
+        <ul id="alerts-list" class="alerts"></ul>
       </div>
-      <div class="chart-box"><canvas id="chart" aria-label="Travel time chart"></canvas></div>
-    </div>
-  </section>
+    </section>
 
-  <section class="bottom">
-    <div class="card alerts-card">
-      <div class="card-head"><h2>Alerts</h2><span class="muted">from the AI agent (also emailed)</span></div>
-      <ul id="alerts"></ul>
-    </div>
-    <div class="card chat-card">
-      <div class="card-head"><h2>Ask the traffic agent</h2><span class="muted" id="chat-provider"></span></div>
-      <div id="chat-log"></div>
-      <form id="chat-form">
-        <input id="chat-input" autocomplete="off" placeholder="Which roads will be congested in 30 minutes, and why?">
-        <button type="submit">Ask</button>
-      </form>
-    </div>
-  </section>
-</main>
-
+    <section data-view="assistant" hidden>
+      <div class="card chat">
+        <div id="chat-log" aria-live="polite"></div>
+        <div id="chips" class="chips"></div>
+        <form id="chat-form"><input id="chat-input" autocomplete="off" aria-label="Question" placeholder="Ask about traffic, forecasts or history"><button type="submit">Ask</button></form>
+      </div>
+    </section>
+  </main>
+</div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
         integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

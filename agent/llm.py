@@ -2,7 +2,8 @@
 
   bedrock    ChatBedrockConverse, model from BEDROCK_MODEL_ID (chosen by check_access.py)
   anthropic  ChatAnthropic, key from LLM_API_KEY or Secrets Manager (LLM_API_KEY_SECRET_NAME)
-  openai     ChatOpenAI, same key handling
+  openai     ChatOpenAI, same key handling; LLM_BASE_URL + LLM_MODEL select any
+             OpenAI-compatible provider (e.g. Groq)
   none       no LLM: deterministic answers built from the same tool calls (local mode/tests)
 
 If Bedrock refuses a call (access denied, model not enabled) and a fallback key is
@@ -49,7 +50,7 @@ def make_model(provider: str, st: Settings):
     if provider == "openai":
         from langchain_openai import ChatOpenAI
         return ChatOpenAI(model=model or DEFAULT_MODELS["openai"], api_key=api_key(), temperature=0.2,
-                          max_tokens=900, timeout=25)
+                          base_url=os.environ.get("LLM_BASE_URL") or None, max_tokens=900, timeout=25)
     return None
 
 
